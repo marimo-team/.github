@@ -40,6 +40,21 @@ Give the token only write scopes. Find a review by `github.repository`, `github.
 `github.run_id`. The conversation text is in log events, not spans, and Claude's spans aren't nested
 under one trace, so read a review through its log events, ordered by `event.sequence`.
 
+## Doppler identity
+
+The model key is in the `ci_agent` config of the `marimo-oss-bot` Doppler project. The agent
+identity trusts GitHub OIDC tokens that carry these claims:
+
+- `repository_owner`: `marimo-team`
+- `ref`: `refs/heads/<default branch>`
+- `job_workflow_ref`: `marimo-team/.github/.github/workflows/agent-*.yml@*`
+
+> TODO, when the identity is created: Doppler doesn't document wildcard matching, so check that a
+> review fetches its keys with this `job_workflow_ref` and fails with `…/workflows/other-*.yml@*`.
+> If the wildcard doesn't match, drop the claim: the value ends in the caller's pinned SHA, so an
+> exact value breaks on every bump. Also check whether these claims apply to the whole identity or
+> to each subject; if per subject, move them into step 3 below. Then replace this note.
+
 ## Adding a repository
 
 1. Create the `agent-review` label.
@@ -48,12 +63,7 @@ under one trace, so read a review through its log events, ordered by `event.sequ
 3. In Doppler, add `repo:marimo-team/<repository>:environment:agent` to the agent identity's
    subjects. Repositories created, renamed, or transferred after July 15, 2026 have IDs in the
    subject (`repo:marimo-team@<id>/<repository>@<id>:…`), so copy it from the repository's OIDC
-   settings preview. Also require `repository_owner` `marimo-team`, `ref`
-   `refs/heads/<default branch>`, and `job_workflow_ref`
-   `marimo-team/.github/.github/workflows/agent-*.yml@*`. Doppler doesn't document wildcard
-   matching, so check it once: a review fetches its keys with this value, and fails with
-   `…/workflows/other-*.yml@*`. If the wildcard doesn't match, drop `job_workflow_ref`: the value
-   ends in the caller's pinned SHA, so an exact value breaks on every bump.
+   settings preview.
 4. Add a caller workflow:
 
    ```yaml

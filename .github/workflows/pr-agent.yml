@@ -17,24 +17,26 @@ name: PR Agent
 #         pull-requests: write
 #       secrets:
 #         AGENT_REVIEW_DOPPLER_TOKEN: ${{ secrets.AGENT_REVIEW_DOPPLER_TOKEN }}
+#       # Optional; defaults to OPENAI_MODEL in marimo-agent/code-review.
+#       # with:
+#       #   model: <model>
 #
 # A repo adds its own review instructions in `.pr_agent.toml`. PR-Agent reads that
 # file from the default branch, so a PR can't change it.
 on:
   workflow_call:
+    inputs:
+      model:
+        description: Model to use instead of OPENAI_MODEL in marimo-agent/code-review, named as the gateway serves it
+        type: string
+        required: false
+        default: ""
     secrets:
       AGENT_REVIEW_DOPPLER_TOKEN:
         description: Read-only Doppler service token for marimo-agent/code-review
         required: true
 
 permissions: {}
-
-env:
-  # Served by our OpenAI-compatible gateway (OPENAI_BASE_URL), so it needs the `openai/`
-  # prefix to route through litellm's OpenAI-compatible path.
-  PR_AGENT_MODEL: "openai/zai-org/GLM-5.2"
-  # Required because the model isn't in PR-Agent's token registry.
-  PR_AGENT_MODEL_CONTEXT_WINDOW: "200000"
 
 jobs:
   pr-agent:
@@ -61,6 +63,15 @@ jobs:
         with:
           doppler-token: ${{ secrets.AGENT_REVIEW_DOPPLER_TOKEN }}
 
+      - name: Choose model
+        id: model
+        env:
+          MODEL: ${{ inputs.model || steps.secrets.outputs.OPENAI_MODEL }}
+        # The `openai/` prefix routes through litellm's OpenAI-compatible path to our gateway.
+        run: |
+          [[ -n "$MODEL" ]] || { echo '::error::Set OPENAI_MODEL in marimo-agent/code-review or pass the model input'; exit 1; }
+          echo "name=openai/$MODEL" >> "$GITHUB_OUTPUT"
+
       - name: Run PR Agent
         # v0.41.0; v0.41.1 was tagged on GitHub but never published to Docker Hub.
         uses: docker://pragent/pr-agent@sha256:3121a7b8e3ab497b4df09dea6a444da8f01a474496c8c2f722828512c52fd266
@@ -69,11 +80,12 @@ jobs:
           OPENAI_KEY: ${{ steps.secrets.outputs.OPENAI_KEY }}
           OPENAI.API_BASE: ${{ steps.secrets.outputs.OPENAI_BASE_URL }}
 
-          config.model: ${{ env.PR_AGENT_MODEL }}
+          config.model: ${{ steps.model.outputs.name }}
           # Repeating the model buys a retry. Unset, PR-Agent falls back to OpenAI
           # defaults the gateway doesn't serve.
-          config.fallback_models: '["${{ env.PR_AGENT_MODEL }}"]'
-          config.custom_model_max_tokens: ${{ env.PR_AGENT_MODEL_CONTEXT_WINDOW }}
+          config.fallback_models: '["${{ steps.model.outputs.name }}"]'
+          # Required because our models aren't in PR-Agent's token registry.
+          config.custom_model_max_tokens: "200000"
           # The effective input cap: PR-Agent takes min(this, custom_model_max_tokens),
           # and its 32000 default clips larger diffs.
           config.max_model_tokens: "128000"

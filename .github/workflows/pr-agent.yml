@@ -1,8 +1,8 @@
 name: PR Agent
 
-# A member or collaborator comments `/review`, `/describe`, `/improve` or
-# `/ask <question>` on a PR. Callers trigger on `issue_comment`, which runs with
-# the base repository's secrets, so this works on fork PRs too:
+# Someone with write access comments `/review`, `/describe` or `/ask <question>` on a
+# PR. Callers trigger on `issue_comment`, which runs with the base repository's
+# secrets, so this works on fork PRs too:
 #
 #   on:
 #     issue_comment:
@@ -10,6 +10,8 @@ name: PR Agent
 #   permissions: {}
 #   jobs:
 #     pr-agent:
+#       # Skips the run for comments that aren't commands.
+#       if: github.event.issue.pull_request && startsWith(github.event.comment.body, '/')
 #       uses: marimo-team/.github/.github/workflows/pr-agent.yml@<sha>
 #       permissions:
 #         contents: read
@@ -21,8 +23,8 @@ name: PR Agent
 #       # with:
 #       #   model: <model>
 #
-# A repo adds its own review instructions in `.pr_agent.toml`. PR-Agent reads that
-# file from the default branch, so a PR can't change it.
+# PR-Agent reads a repo's `.pr_agent.toml` and `AGENTS.md` from the default branch,
+# so a PR can't change them.
 on:
   workflow_call:
     inputs:
@@ -39,21 +41,53 @@ on:
 permissions: {}
 
 jobs:
+  authorize:
+    if: github.event_name == 'issue_comment' && github.event.issue.pull_request
+    runs-on: ${{ vars.CI_RUNNER_SMALL || (github.event.repository.private && 'ubuntu-small' || 'ubuntu-p-small') }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+    steps:
+      - name: Check the command and the commenter's access
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BODY: ${{ github.event.comment.body }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+          REPO: ${{ github.repository }}
+        # Only exact commands with no `--` options, so a comment can't change PR-Agent's
+        # settings or run a command we haven't vetted.
+        run: |
+          body="${BODY#"${BODY%%[![:space:]]*}"}"
+          body="${body%"${body##*[![:space:]]}"}"
+          if [[ "$body" == *--* ]] || ! [[ "$body" == /review || "$body" == /describe || "$body" =~ ^/ask[[:space:]]+[^[:space:]] ]]; then
+            echo "Not a supported command; skipping."
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Private org members don't show up as MEMBER in author_association, so ask
+          # for the commenter's actual access instead.
+          permission=$(gh api "repos/$REPO/collaborators/$COMMENTER/permission" --jq .permission) || permission=none
+          if [[ "$permission" != admin && "$permission" != write ]]; then
+            echo "$COMMENTER has $permission access; PR-Agent needs write."
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "allowed=true" >> "$GITHUB_OUTPUT"
+
   pr-agent:
-    # Only members and collaborators, so outsiders can't spend the model budget or
-    # steer what gets posted.
-    if: >-
-      github.event_name == 'issue_comment' &&
-      github.event.issue.pull_request &&
-      startsWith(github.event.comment.body, '/') &&
-      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+    needs: authorize
+    if: needs.authorize.outputs.allowed == 'true'
     # The gateway only accepts requests from our runners' IP ranges.
     runs-on: ${{ vars.CI_RUNNER_SMALL || (github.event.repository.private && 'ubuntu-small' || 'ubuntu-p-small') }}
     timeout-minutes: 15
     permissions:
       contents: read
       issues: write # replies to commands
-      pull-requests: write # reviews, descriptions, and suggestions
+      pull-requests: write # reviews and descriptions
     # PR-Agent reads the PR through the API. Write scopes stay safe only while nothing
     # here checks out or runs PR code, so don't add a checkout or build step.
     steps:
@@ -73,8 +107,7 @@ jobs:
           echo "name=openai/$MODEL" >> "$GITHUB_OUTPUT"
 
       - name: Run PR Agent
-        # v0.41.0; v0.41.1 was tagged on GitHub but never published to Docker Hub.
-        uses: docker://pragent/pr-agent@sha256:3121a7b8e3ab497b4df09dea6a444da8f01a474496c8c2f722828512c52fd266
+        uses: docker://pragent/pr-agent@sha256:94c7134dc1d6addde4e3d62738d6076996e3cf0ef561fc5e15eb72d46667e2dd # 0.51.0-github_action
         env:
           GITHUB_TOKEN: ${{ github.token }}
           OPENAI_KEY: ${{ steps.secrets.outputs.OPENAI_KEY }}
@@ -86,14 +119,14 @@ jobs:
           config.fallback_models: '["${{ steps.model.outputs.name }}"]'
           # Required because our models aren't in PR-Agent's token registry.
           config.custom_model_max_tokens: "200000"
-          # The effective input cap: PR-Agent takes min(this, custom_model_max_tokens),
-          # and its 32000 default clips larger diffs.
+          # The input cap: PR-Agent takes min(this, custom_model_max_tokens), so this
+          # leaves room for the response.
           config.max_model_tokens: "128000"
 
           pr_reviewer.num_max_findings: "5"
           pr_reviewer.require_todo_scan: "true"
           # No ticket integration; leaving this on logs an error every run.
           pr_reviewer.require_ticket_analysis_review: "false"
-          # The default of 0 publishes every low-value nit.
-          pr_code_suggestions.suggestions_score_threshold: "6"
-          pr_code_suggestions.publish_output_no_suggestions: "false"
+          # These create and apply labels outside each repo's own label set.
+          pr_reviewer.enable_review_labels_effort: "false"
+          pr_reviewer.enable_review_labels_security: "false"

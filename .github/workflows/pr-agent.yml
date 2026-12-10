@@ -1,0 +1,87 @@
+name: PR Agent
+
+# A member or collaborator comments `/review`, `/describe`, `/improve` or
+# `/ask <question>` on a PR. Callers trigger on `issue_comment`, which runs with
+# the base repository's secrets, so this works on fork PRs too:
+#
+#   on:
+#     issue_comment:
+#       types: [created]
+#   permissions: {}
+#   jobs:
+#     pr-agent:
+#       uses: marimo-team/.github/.github/workflows/pr-agent.yml@<sha>
+#       permissions:
+#         contents: read
+#         issues: write
+#         pull-requests: write
+#       secrets:
+#         AGENT_REVIEW_DOPPLER_TOKEN: ${{ secrets.AGENT_REVIEW_DOPPLER_TOKEN }}
+#
+# A repo adds its own review instructions in `.pr_agent.toml`. PR-Agent reads that
+# file from the default branch, so a PR can't change it.
+on:
+  workflow_call:
+    secrets:
+      AGENT_REVIEW_DOPPLER_TOKEN:
+        description: Read-only Doppler service token for marimo-agent/code-review
+        required: true
+
+permissions: {}
+
+env:
+  # Served by our OpenAI-compatible gateway (OPENAI_BASE_URL), so it needs the `openai/`
+  # prefix to route through litellm's OpenAI-compatible path.
+  PR_AGENT_MODEL: "openai/zai-org/GLM-5.2"
+  # Required because the model isn't in PR-Agent's token registry.
+  PR_AGENT_MODEL_CONTEXT_WINDOW: "200000"
+
+jobs:
+  pr-agent:
+    # Only members and collaborators, so outsiders can't spend the model budget or
+    # steer what gets posted.
+    if: >-
+      github.event_name == 'issue_comment' &&
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/') &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+    # The gateway only accepts requests from our runners' IP ranges.
+    runs-on: ${{ vars.CI_RUNNER_SMALL || (github.event.repository.private && 'ubuntu-small' || 'ubuntu-p-small') }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write # replies to commands
+      pull-requests: write # reviews, descriptions, and suggestions
+    # PR-Agent reads the PR through the API. Write scopes stay safe only while nothing
+    # here checks out or runs PR code, so don't add a checkout or build step.
+    steps:
+      - name: Fetch Doppler secrets
+        id: secrets
+        uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
+        with:
+          doppler-token: ${{ secrets.AGENT_REVIEW_DOPPLER_TOKEN }}
+
+      - name: Run PR Agent
+        # v0.41.0; v0.41.1 was tagged on GitHub but never published to Docker Hub.
+        uses: docker://pragent/pr-agent@sha256:3121a7b8e3ab497b4df09dea6a444da8f01a474496c8c2f722828512c52fd266
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          OPENAI_KEY: ${{ steps.secrets.outputs.OPENAI_KEY }}
+          OPENAI.API_BASE: ${{ steps.secrets.outputs.OPENAI_BASE_URL }}
+
+          config.model: ${{ env.PR_AGENT_MODEL }}
+          # Repeating the model buys a retry. Unset, PR-Agent falls back to OpenAI
+          # defaults the gateway doesn't serve.
+          config.fallback_models: '["${{ env.PR_AGENT_MODEL }}"]'
+          config.custom_model_max_tokens: ${{ env.PR_AGENT_MODEL_CONTEXT_WINDOW }}
+          # The effective input cap: PR-Agent takes min(this, custom_model_max_tokens),
+          # and its 32000 default clips larger diffs.
+          config.max_model_tokens: "128000"
+
+          pr_reviewer.num_max_findings: "5"
+          pr_reviewer.require_todo_scan: "true"
+          # No ticket integration; leaving this on logs an error every run.
+          pr_reviewer.require_ticket_analysis_review: "false"
+          # The default of 0 publishes every low-value nit.
+          pr_code_suggestions.suggestions_score_threshold: "6"
+          pr_code_suggestions.publish_output_no_suggestions: "false"

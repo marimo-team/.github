@@ -130,3 +130,5 @@ jobs:
           # These create and apply labels outside each repo's own label set.
           pr_reviewer.enable_review_labels_effort: "false"
           pr_reviewer.enable_review_labels_security: "false"
+          # Rewriting the PR body would drop the author's text and the PR template.
+          pr_description.publish_description_as_comment: "true"

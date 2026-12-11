@@ -83,7 +83,8 @@ jobs:
     if: needs.authorize.outputs.allowed == 'true'
     # The gateway only accepts requests from our runners' IP ranges.
     runs-on: ${{ vars.CI_RUNNER_SMALL || (github.event.repository.private && 'ubuntu-small' || 'ubuntu-p-small') }}
-    timeout-minutes: 15
+    # Up to four model attempts (two each for the model and its fallback) of ai_timeout each.
+    timeout-minutes: 45
     permissions:
       contents: read
       issues: write # replies to commands
@@ -122,6 +123,8 @@ jobs:
           # The input cap: PR-Agent takes min(this, custom_model_max_tokens), so this
           # leaves room for the response.
           config.max_model_tokens: "128000"
+          # Reasoning models can spend minutes thinking; the default of 120s cuts them off.
+          config.ai_timeout: "600"
 
           pr_reviewer.num_max_findings: "5"
           pr_reviewer.require_todo_scan: "true"

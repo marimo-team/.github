@@ -1,0 +1,134 @@
+name: PR Agent
+
+# Someone with write access comments `/review`, `/describe` or `/ask <question>` on a
+# PR. Callers trigger on `issue_comment`, which runs with the base repository's
+# secrets, so this works on fork PRs too:
+#
+#   on:
+#     issue_comment:
+#       types: [created]
+#   permissions: {}
+#   jobs:
+#     pr-agent:
+#       # Skips the run for comments that aren't commands.
+#       if: github.event.issue.pull_request && startsWith(github.event.comment.body, '/')
+#       uses: marimo-team/.github/.github/workflows/pr-agent.yml@<sha>
+#       permissions:
+#         contents: read
+#         issues: write
+#         pull-requests: write
+#       secrets:
+#         AGENT_REVIEW_DOPPLER_TOKEN: ${{ secrets.AGENT_REVIEW_DOPPLER_TOKEN }}
+#       # Optional; defaults to OPENAI_MODEL in marimo-agent/code-review.
+#       # with:
+#       #   model: <model>
+#
+# PR-Agent reads a repo's `.pr_agent.toml` and `AGENTS.md` from the default branch,
+# so a PR can't change them.
+on:
+  workflow_call:
+    inputs:
+      model:
+        description: Model to use instead of OPENAI_MODEL in marimo-agent/code-review, named as the gateway serves it
+        type: string
+        required: false
+        default: ""
+    secrets:
+      AGENT_REVIEW_DOPPLER_TOKEN:
+        description: Read-only Doppler service token for marimo-agent/code-review
+        required: true
+
+permissions: {}
+
+jobs:
+  authorize:
+    if: github.event_name == 'issue_comment' && github.event.issue.pull_request
+    runs-on: ${{ vars.CI_RUNNER_SMALL || (github.event.repository.private && 'ubuntu-small' || 'ubuntu-p-small') }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+    steps:
+      - name: Check the command and the commenter's access
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BODY: ${{ github.event.comment.body }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+          REPO: ${{ github.repository }}
+        # Only exact commands with no `--` options, so a comment can't change PR-Agent's
+        # settings or run a command we haven't vetted.
+        run: |
+          body="${BODY#"${BODY%%[![:space:]]*}"}"
+          body="${body%"${body##*[![:space:]]}"}"
+          if [[ "$body" == *--* ]] || ! [[ "$body" == /review || "$body" == /describe || "$body" =~ ^/ask[[:space:]]+[^[:space:]] ]]; then
+            echo "Not a supported command; skipping."
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Private org members don't show up as MEMBER in author_association, so ask
+          # for the commenter's actual access instead.
+          permission=$(gh api "repos/$REPO/collaborators/$COMMENTER/permission" --jq .permission) || permission=none
+          if [[ "$permission" != admin && "$permission" != write ]]; then
+            echo "$COMMENTER has $permission access; PR-Agent needs write."
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "allowed=true" >> "$GITHUB_OUTPUT"
+
+  pr-agent:
+    needs: authorize
+    if: needs.authorize.outputs.allowed == 'true'
+    # The gateway only accepts requests from our runners' IP ranges.
+    runs-on: ${{ vars.CI_RUNNER_SMALL || (github.event.repository.private && 'ubuntu-small' || 'ubuntu-p-small') }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write # replies to commands
+      pull-requests: write # reviews and descriptions
+    # PR-Agent reads the PR through the API. Write scopes stay safe only while nothing
+    # here checks out or runs PR code, so don't add a checkout or build step.
+    steps:
+      - name: Fetch Doppler secrets
+        id: secrets
+        uses: dopplerhq/secrets-fetch-action@451892f16195f9ac360e1a5bcbf0b5fd0e957534 # v2.0.0
+        with:
+          doppler-token: ${{ secrets.AGENT_REVIEW_DOPPLER_TOKEN }}
+
+      - name: Choose model
+        id: model
+        env:
+          MODEL: ${{ inputs.model || steps.secrets.outputs.OPENAI_MODEL }}
+        # The `openai/` prefix routes through litellm's OpenAI-compatible path to our gateway.
+        run: |
+          [[ -n "$MODEL" ]] || { echo '::error::Set OPENAI_MODEL in marimo-agent/code-review or pass the model input'; exit 1; }
+          echo "name=openai/$MODEL" >> "$GITHUB_OUTPUT"
+
+      - name: Run PR Agent
+        uses: docker://pragent/pr-agent@sha256:94c7134dc1d6addde4e3d62738d6076996e3cf0ef561fc5e15eb72d46667e2dd # 0.51.0-github_action
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          OPENAI_KEY: ${{ steps.secrets.outputs.OPENAI_KEY }}
+          OPENAI.API_BASE: ${{ steps.secrets.outputs.OPENAI_BASE_URL }}
+
+          config.model: ${{ steps.model.outputs.name }}
+          # Repeating the model buys a retry. Unset, PR-Agent falls back to OpenAI
+          # defaults the gateway doesn't serve.
+          config.fallback_models: '["${{ steps.model.outputs.name }}"]'
+          # Required because our models aren't in PR-Agent's token registry.
+          config.custom_model_max_tokens: "200000"
+          # The input cap: PR-Agent takes min(this, custom_model_max_tokens), so this
+          # leaves room for the response.
+          config.max_model_tokens: "128000"
+
+          pr_reviewer.num_max_findings: "5"
+          pr_reviewer.require_todo_scan: "true"
+          # No ticket integration; leaving this on logs an error every run.
+          pr_reviewer.require_ticket_analysis_review: "false"
+          # These create and apply labels outside each repo's own label set.
+          pr_reviewer.enable_review_labels_effort: "false"
+          pr_reviewer.enable_review_labels_security: "false"
+          # Rewriting the PR body would drop the author's text and the PR template.
+          pr_description.publish_description_as_comment: "true"

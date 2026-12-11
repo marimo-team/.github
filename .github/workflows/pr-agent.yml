@@ -83,7 +83,8 @@ jobs:
     if: needs.authorize.outputs.allowed == 'true'
     # The gateway only accepts requests from our runners' IP ranges.
     runs-on: ${{ vars.CI_RUNNER_SMALL || (github.event.repository.private && 'ubuntu-small' || 'ubuntu-p-small') }}
-    timeout-minutes: 15
+    # PR-Agent makes two attempts of up to ai_timeout each.
+    timeout-minutes: 25
     permissions:
       contents: read
       issues: write # replies to commands
@@ -114,14 +115,16 @@ jobs:
           OPENAI.API_BASE: ${{ steps.secrets.outputs.OPENAI_BASE_URL }}
 
           config.model: ${{ steps.model.outputs.name }}
-          # Repeating the model buys a retry. Unset, PR-Agent falls back to OpenAI
-          # defaults the gateway doesn't serve.
-          config.fallback_models: '["${{ steps.model.outputs.name }}"]'
+          # Unset, PR-Agent falls back to an OpenAI default the gateway doesn't serve.
+          # A fallback also repeats the same slow generation after a timeout.
+          config.fallback_models: "[]"
           # Required because our models aren't in PR-Agent's token registry.
           config.custom_model_max_tokens: "200000"
           # The input cap: PR-Agent takes min(this, custom_model_max_tokens), so this
           # leaves room for the response.
           config.max_model_tokens: "128000"
+          # Reasoning models can spend minutes thinking; the default of 120s cuts them off.
+          config.ai_timeout: "600"
 
           pr_reviewer.num_max_findings: "5"
           pr_reviewer.require_todo_scan: "true"
